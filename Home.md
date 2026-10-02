@@ -1,1 +1,141 @@
-Welcome to the tunny wiki!
+# Tunny
+
+**Programmable egress routing for multi-node networks.**
+
+Tunny routes selected outbound traffic through configured provider nodes. A provider is a reachable node that can connect to the internet on the client's behalf. Tunny can reach providers over direct networking or Tailscale.
+
+Tailscale answers **how can one node reach another?** Tunny answers **which provider should handle this outbound flow?**
+
+```text
+Client
+  |
+  v
+Tunny
+  |
+  +-- route matching --> provider address
+                              |
+                         transport
+                              |
+                         Provider
+                              |
+                          Internet
+```
+
+## Why Tunny?
+
+Tunny sits beside other networking tools rather than replacing them:
+
+| Concern | Typical tools | Tunny's role |
+| --- | --- | --- |
+| Node connectivity | Tailscale, WireGuard | Uses direct networking or Tailscale to reach a provider. |
+| Endpoint selection | GSLB, GeoDNS | Routes a flow according to configured destination-to-provider rules. |
+| Application proxying | HAProxy, Nginx, Envoy | Provides a SOCKS5 entry point and a small provider forwarding protocol. |
+| Network path selection | BGP, ECMP | Can be part of the network that makes providers reachable. |
+| Internet egress selection | Egress gateways and VPN exits | Treats reachable machines as provider nodes and sends selected traffic through one. |
+
+Tunny is not primarily a VPN, generic load balancer, GSLB, or IP-changing service. TUN and SOCKS5 are entry modes for applying its egress-routing behavior.
+
+## Use cases
+
+- **Multiple VPS egress points:** map selected destinations to VPS instances in Japan, Singapore, the US, or another reachable location.
+- **Geo-specific egress:** deliberately send a destination through a chosen provider instead of selecting the nearest endpoint.
+- **VPN-like system routing:** use the TUN mode for selected system traffic where the platform's TUN implementation supports routing.
+- **Application routing:** use the SOCKS5 mode when only selected applications should use Tunny.
+- **Multi-provider experiments:** operate several provider nodes and combine Tunny with external health checks, DNS, BGP, or ECMP. Automatic provider pools and health-aware selection are not implemented by core Tunny today.
+
+## How it works
+
+1. A client sends traffic to the SOCKS5 proxy or TUN interface.
+2. Tunny identifies the destination hostname or IP address.
+3. The route table checks for an exact configured hostname or resolved IP match.
+4. Unmatched traffic uses the normal network path.
+5. Matched traffic is sent to the configured provider address.
+6. The provider connects to the destination over TCP and forwards bytes in both directions.
+
+The current route table maps one hostname to one provider name. It does not implement wildcards, CIDR matching, longest-prefix matching, automatic provider selection, or failover.
+
+## Components
+
+- **Tunnel:** reads IPv4 packets from a TUN device and uses gVisor TCP/UDP handlers; the current provider forwarding protocol is TCP-only.
+- **Proxy:** exposes a SOCKS5 listener and routes matched connections through a provider.
+- **Provider:** accepts Tunny's internal `CONNECT host:port` request and dials the destination.
+- **Node:** supplies direct or Tailscale `Dial` and `Listen` operations.
+- **Control plane:** exposes gRPC and an HTTP/JSON gateway for status and route changes.
+- **Data plane:** carries the actual proxy, provider, and tunnel traffic.
+
+See [docs/architecture.md](architecture.md) and [docs/concepts.md](concepts.md).
+
+## Quick start
+
+The smallest working example uses a local provider and a local SOCKS5 proxy:
+
+```bash
+go run ./cmd/tunny provider -c example/proxy-provider/provider.yaml
+```
+
+In another terminal:
+
+```bash
+go run ./cmd/tunny proxy -c example/proxy-provider/client.yaml
+```
+
+Then test a routed request:
+
+```bash
+curl --proxy socks5h://127.0.0.1:1080 --connect-timeout 5 --max-time 10 https://example.com
+```
+
+The example routes `example.com` to `127.0.0.1:7070`; unmatched destinations use the client's normal network connection. See [docs/examples/single-provider.md](examples/single-provider.md).
+
+Build the binary with:
+
+```bash
+make build
+./tunny --help
+```
+
+The global flags are `--config`, `--daemon`, `--pid`, and `--log`. The commands are `proxy`, `provider`, `tunnel`, `daemon status`, and `daemon stop`.
+
+## Control plane
+
+Enable it in a config file:
+
+```yaml
+control_plane:
+  enabled: true
+  listen: 127.0.0.1:7071
+  http_listen: 127.0.0.1:7072
+```
+
+The HTTP gateway exposes `GET /v1/status`, `GET /v1/routes`, `POST /v1/routes`, and `DELETE /v1/routes/{hostname}`. See [docs/control-plane.md](control-plane.md).
+
+## Documentation
+
+The same documentation is synchronized to the [GitHub Wiki](https://github.com/Aldiwildan77/tunny/wiki) when changes land on `master`.
+
+- [Concepts](concepts.md)
+- [Architecture](architecture.md)
+- [Routing](routing.md)
+- [Providers](providers.md)
+- [Transports](transports.md)
+- [Tunnel mode](tunnel.md)
+- [Proxy mode](proxy.md)
+- [Control plane](control-plane.md)
+- [Multi-node operation](multi-node.md)
+- [Single-provider example](examples/single-provider.md)
+- [Tailscale example](examples/tailscale.md)
+- [Multi-provider example](examples/multi-provider.md)
+- [Daemon operation](daemon.md)
+- [Development](development.md)
+
+## Status
+
+**Implemented:** direct and Tailscale nodes, exact hostname/IP route matching, SOCKS5 proxying, the provider forwarding protocol, control-plane status and route APIs, and platform-specific daemon process handling.
+
+**Experimental:** the BGP/gdnsd topology under [example/bgp-multi-node](example/bgp-multi-node) combines Tunny with FRR and gdnsd. It is an example environment, not a built-in Tunny routing algorithm.
+
+**Planned or not implemented:** automatic provider pools, health-aware selection, latency/load-aware routing, wildcard/CIDR route matching, IPv6 tunnel routing, and automatic failover in the core route table.
+
+## Related technologies
+
+Tailscale, WireGuard, WARP, HAProxy, Nginx, Envoy, GSLB/GeoDNS, BGP, ECMP, anyhop, and global-egress address adjacent layers or related egress workflows. Tunny's intended abstraction is a route-aware client that chooses a reachable provider node for selected outbound traffic; it does not claim to replace those systems.
